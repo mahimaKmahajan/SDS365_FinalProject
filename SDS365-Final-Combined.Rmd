@@ -1,0 +1,454 @@
+---
+title: "SDS365_Final Project"
+author: "Mahima, Srinidhi, Arav, Garv"
+date: "2026-12-7"
+output:
+  pdf_document: default
+  html_document: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+## Installing the package
+
+```{r, eval=FALSE}
+install.packages("cricketdata", dependencies = TRUE)
+```
+
+## Loading libraries
+
+```{r}
+library(cricketdata)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(tidyr)
+library(scales)
+library(lubridate)
+library(car)
+```
+
+## Loading data
+
+```{r}
+matches_raw <- readRDS("t20_matches.rds")
+```
+
+## Building the innings-level table
+
+```{r}
+matches <- matches_raw |>
+  mutate(
+    Date       = as.Date(date, format = "%Y/%m/%d"),
+    bat_first  = ifelse(toss_decision == "bat", toss_winner,
+                        ifelse(toss_winner == team1, team2, team1)),
+    bat_second = ifelse(bat_first == team1, team2, team1)
+  )
+
+t20 <- bind_rows(
+  matches |> transmute(match_id, Date, Team = bat_first, Opposition = bat_second,
+                       Innings = "Batting first", toss_winner, toss_decision, winner, outcome),
+  matches |> transmute(match_id, Date, Team = bat_second, Opposition = bat_first,
+                       Innings = "Batting second", toss_winner, toss_decision, winner, outcome)
+) |>
+  mutate(
+    Innings = factor(Innings, levels = c("Batting first", "Batting second")),
+    WonToss = Team == toss_winner,
+    Result  = case_when(
+      !is.na(winner)     ~ ifelse(winner == Team, "won", "lost"),
+      outcome == "tie"   ~ "tied",
+      TRUE               ~ "no result"
+    )
+  ) |>
+  arrange(Date, match_id)
+
+nrow(t20)
+table(t20$Result)
+```
+
+```{r}
+clean_matches <- matches |>
+  filter(Date >= as.Date("2016-01-01"),
+         Date <= as.Date("2026-10-14"),
+         !is.na(winner),
+         is.na(method)) |>
+  mutate(toss_winner_won = toss_winner == winner)
+
+clean_ids <- clean_matches$match_id
+nrow(clean_matches)
+
+full_members <- c("Australia", "Bangladesh", "England", "India",
+                  "Ireland", "New Zealand", "Pakistan", "South Africa",
+                  "Sri Lanka", "West Indies", "Zimbabwe")
+
+wilson <- function(wins, n) prop.test(wins, n, correct = FALSE)$conf.int
+```
+
+## Figure 1: Win rate by decision
+
+```{r}
+toss_summary <- clean_matches |>
+  group_by(toss_decision) |>
+  summarise(matches = n(), toss_winner_wins = sum(toss_winner_won), .groups = "drop") |>
+  mutate(win_rate = toss_winner_wins / matches,
+         se    = sqrt(win_rate * (1 - win_rate) / matches),
+         moe   = 1.96 * se,
+         ci_lo = win_rate - moe,
+         ci_hi = win_rate + moe)
+
+ggplot(toss_summary, aes(x = toss_decision, y = win_rate)) +
+  geom_col(width = 0.5, fill = "steelblue") +
+  geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), width = 0.15) +
+  geom_hline(yintercept = 0.5, linetype = "dashed") +
+  geom_text(aes(label = paste0("n = ", matches)), y = 0.05, color = "white") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Toss Winner Win Rate by Decision (T20Is Since 2016)",
+       x = "Toss decision", y = "Toss winner win rate")
+
+ggsave("winrate_by_decision.png", width = 7, height = 5, dpi = 200, bg = "white")
+
+kable(toss_summary, digits = 3,
+      col.names = c("Decision", "Matches", "Toss winner wins", "Win rate",
+                    "SE", "Margin of error (1.96 x SE)", "95% CI low", "95% CI high"),
+      caption = "Toss-winner win rate by decision, with margin of error and 95% CI")
+
+chisq.test(table(clean_matches$toss_decision, clean_matches$toss_winner_won))
+```
+
+```{r}
+binom.test(sum(clean_matches$toss_winner_won), nrow(clean_matches), p = 0.5)
+
+prop.test(x = rev(toss_summary$toss_winner_wins), n = rev(toss_summary$matches))
+```
+
+## Figure 2: Win rate by decision and year
+
+```{r}
+by_year <- clean_matches |>
+  group_by(year = year(Date), toss_decision) |>
+  summarise(n = n(), wins = sum(toss_winner_won), .groups = "drop") |>
+  rowwise() |>
+  mutate(win_rate = wins / n,
+         lo = wilson(wins, n)[1],
+         hi = wilson(wins, n)[2]) |>
+  ungroup()
+
+ggplot(by_year, aes(year, win_rate, colour = toss_decision, fill = toss_decision)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey50") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 1) +
+  geom_point(aes(size = n)) +
+  scale_y_continuous(labels = percent) +
+  scale_x_continuous(breaks = sort(unique(by_year$year))) +
+  coord_cartesian(ylim = c(0.1, 0.72)) +
+  labs(title = "Toss-winner win rate by decision and year (men's T20Is, 2016 onward)",
+       subtitle = "Shaded bands are 95% confidence intervals; dashed line is 50%",
+       x = "Year", y = "Toss winner win rate",
+       colour = "Toss decision", fill = "Toss decision", size = "Matches") +
+  theme_minimal(base_size = 13)
+
+ggsave("winrate_by_year.png", width = 9, height = 5, dpi = 200, bg = "white")
+
+kable(by_year, digits = 3,
+      caption = "Toss-winner win rate by year and decision, with 95% Wilson CIs")
+```
+
+## Figure 3: Win rate by decision and venue (venues with 30+ matches)
+
+```{r}
+by_venue <- clean_matches |>
+  mutate(
+    venue = if_else(startsWith(venue, "Gymkhana Club Ground"),
+                    paste0("Gymkhana Club Ground (", city, ")"), venue),
+    venue = sub(",.*$", "", venue),
+    venue = sub("\\. Rwanda$", "", venue),
+    venue = sub(" Oman Cricket.*$", "", venue)) |>
+  group_by(venue) |>
+  filter(n() >= 30) |>
+  mutate(overall = mean(toss_winner_won)) |>
+  group_by(venue, overall, toss_decision) |>
+  summarise(n = n(), wins = sum(toss_winner_won), .groups = "drop") |>
+  rowwise() |>
+  mutate(win_rate = wins / n,
+         lo = wilson(wins, n)[1],
+         hi = wilson(wins, n)[2]) |>
+  ungroup()
+
+ggplot(by_venue, aes(win_rate, reorder(venue, overall), colour = toss_decision)) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey50") +
+  geom_line(aes(group = venue), colour = "grey75") +
+  geom_point(aes(size = n)) +
+  scale_x_continuous(labels = percent) +
+  labs(title = "Toss-winner win rate by decision at the most-used venues",
+       subtitle = "Venues with at least 30 matches since 2016; point size = matches",
+       x = "Toss winner win rate", y = NULL,
+       colour = "Toss decision", size = "Matches") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position = "plot")
+
+ggsave("winrate_by_venue.png", width = 9, height = 7, dpi = 200, bg = "white")
+
+kable(select(by_venue, -overall), digits = 3,
+      caption = "Toss-winner win rate by venue and decision, with 95% Wilson CIs")
+```
+
+## Table 1: Full-member summary
+
+```{r}
+team_summary <- t20 |>
+  filter(match_id %in% clean_ids, Team %in% full_members) |>
+  group_by(Team) |>
+  summarise(
+    Matches = n(),
+    `Win rate (%)` = 100 * mean(Result == "won"),
+    `Batting 1st matches` = sum(Innings == "Batting first"),
+    `Win rate batting 1st (%)` = 100 * mean(Result[Innings == "Batting first"] == "won"),
+    `Batting 2nd matches` = sum(Innings == "Batting second"),
+    `Win rate batting 2nd (%)` = 100 * mean(Result[Innings == "Batting second"] == "won"),
+    `Chose to field after toss (%)` = 100 * mean(toss_decision[WonToss] == "field"),
+    .groups = "drop"
+  ) |>
+  arrange(desc(`Win rate (%)`))
+
+kable(team_summary, digits = 1,
+      caption = "Win Rates by Innings and Toss Decision Tendency")
+
+png("team_summary_table.png", width = 2000, height = 650, res = 150)
+gridExtra::grid.table(mutate(team_summary, across(where(is.numeric), ~ round(.x, 1))),
+                      rows = NULL)
+invisible(dev.off())
+```
+
+## Bradley-Terry Model
+
+### Home team for each match
+
+```{r}
+home_cities <- list(
+  "India" = c("Mumbai", "Delhi", "Kolkata", "Chennai", "Bengaluru", "Bangalore",
+              "Hyderabad", "Ahmedabad", "Pune", "Nagpur", "Rajkot", "Indore",
+              "Kanpur", "Lucknow", "Dharamsala", "Mohali", "Chandigarh",
+              "Visakhapatnam", "Thiruvananthapuram", "Guwahati", "Ranchi",
+              "Cuttack", "Raipur", "Jaipur", "Gwalior", "Mullanpur", "New Chandigarh"),
+  "Pakistan" = c("Lahore", "Karachi", "Rawalpindi", "Multan", "Faisalabad"),
+  "Australia" = c("Sydney", "Melbourne", "Adelaide", "Brisbane", "Perth", "Hobart",
+                  "Canberra", "Geelong", "Gold Coast", "Carrara", "Cairns",
+                  "Townsville", "Darwin", "Victoria"),
+  "England" = c("London", "Southampton", "Manchester", "Birmingham", "Nottingham",
+                "Cardiff", "Bristol", "Chester-le-Street", "Leeds", "Taunton",
+                "Hove", "Durham", "Chelmsford"),
+  "New Zealand" = c("Auckland", "Wellington", "Christchurch", "Hamilton", "Napier",
+                    "Mount Maunganui", "Dunedin", "Nelson", "Tauranga", "Queenstown"),
+  "South Africa" = c("Johannesburg", "Cape Town", "Durban", "Centurion",
+                     "Port Elizabeth", "Gqeberha", "East London", "Paarl",
+                     "Bloemfontein", "Potchefstroom", "Benoni", "Kimberley"),
+  "Sri Lanka" = c("Colombo", "Kandy", "Pallekele", "Hambantota", "Dambulla", "Galle"),
+  "Bangladesh" = c("Dhaka", "Mirpur", "Chattogram", "Chittagong", "Sylhet", "Khulna"),
+  "West Indies" = c("Bridgetown", "Barbados", "Kingston", "Jamaica", "Port of Spain",
+                    "Tarouba", "Trinidad", "Gros Islet", "St Lucia", "Basseterre",
+                    "St Kitts", "Providence", "Guyana", "North Sound", "Antigua",
+                    "Kingstown", "St Vincent", "Roseau", "Dominica",
+                    "St George's", "Grenada", "Lauderhill", "Coolidge"),
+  "Zimbabwe" = c("Harare", "Bulawayo"),
+  "Ireland" = c("Dublin", "Malahide", "Belfast", "Bready", "Derry")
+)
+city_country <- setNames(rep(names(home_cities), lengths(home_cities)),
+                         unlist(home_cities))
+
+venue_country <- function(v) sapply(v, function(x) {
+  hit <- city_country[sapply(names(city_country), grepl, x = x, fixed = TRUE)]
+  if (length(hit) > 0) hit[[1]] else NA_character_
+}, USE.NAMES = FALSE)
+```
+
+```{r}
+bt_matches <- matches |>
+  filter(match_id %in% clean_ids,
+         !is.na(bat_first),
+         bat_first %in% full_members,
+         bat_second %in% full_members) |>
+  mutate(
+    bat_first_won = as.numeric(winner == bat_first),
+    place   = if_else(is.na(city) | city == "", venue, city),
+    country = coalesce(unname(city_country[place]), venue_country(place)),
+    home    = case_when(country == bat_first  ~ 1,
+                        country == bat_second ~ -1,
+                        TRUE                  ~ 0),
+    bat_first  = relevel(factor(bat_first), ref = "India"),
+    bat_second = relevel(factor(bat_second, levels = levels(bat_first)), ref = "India"))
+
+nrow(bt_matches)
+nlevels(bt_matches$bat_first)
+
+table(bt_matches$home)
+
+sort(unique(bt_matches$place[is.na(bt_matches$country)]))
+```
+
+### Models
+
+```{r}
+X_simple <- model.matrix(~ bat_first, bt_matches)[, -1] -
+            model.matrix(~ bat_second, bt_matches)[, -1]
+
+BT_simple_glm <- glm(bat_first_won ~ X_simple, data = bt_matches, family = binomial)
+
+BT_model_glm <- glm(bat_first_won ~ bat_first + bat_second,
+                    data = bt_matches, family = binomial)
+
+summary(BT_model_glm)
+```
+
+```{r}
+vif(BT_model_glm)
+```
+
+### Likelihood-ratio tests
+
+```{r}
+BT_simple_home <- update(BT_simple_glm, . ~ . + home)
+BT_model_home  <- update(BT_model_glm,  . ~ . + home)
+
+lrt_separate <- anova(BT_simple_glm, BT_model_glm, test = "Chisq")
+lrt_separate
+
+lrt_home <- anova(BT_simple_glm, BT_simple_home, test = "Chisq")
+lrt_home
+
+lrt_sep_home <- anova(BT_simple_home, BT_model_home, test = "Chisq")
+lrt_sep_home
+```
+
+### Confidence intervals
+
+```{r}
+ci_table <- function(model) {
+  s <- summary(model)$coefficients
+  data.frame(term = rownames(s),
+             est  = s[, "Estimate"],
+             se   = s[, "Std. Error"],
+             p_value = s[, "Pr(>|z|)"]) |>
+    mutate(moe = 1.96 * se,
+           lo = est - moe,
+           hi = est + moe,
+           odds_ratio = exp(est),
+           or_lo = exp(lo),
+           or_hi = exp(hi))
+}
+
+kable(ci_table(BT_simple_home), digits = 3, row.names = FALSE,
+      caption = "Single-strength model with home advantage: coefficients with 95% CIs")
+
+kable(ci_table(BT_model_home), digits = 3, row.names = FALSE,
+      caption = "Batting-first / chasing model with home advantage: coefficients with 95% CIs")
+
+b  <- coef(BT_simple_home)
+ci <- confint.default(BT_simple_home)
+p_bat_first <- plogis(c(est = b[["(Intercept)"]], ci["(Intercept)", ]))
+p_home      <- plogis(c(est = b[["home"]], ci["home", ]))
+p_bat_first
+p_home
+```
+
+### Figure 4: Team strengths
+
+```{r}
+strengths <- ci_table(BT_simple_home) |>
+  filter(startsWith(term, "X_simple")) |>
+  mutate(team = sub("X_simplebat_first", "", term)) |>
+  bind_rows(data.frame(team = "India (baseline)", est = 0, lo = 0, hi = 0))
+
+ggplot(strengths, aes(est, reorder(team, est))) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), colour = "steelblue") +
+  labs(title = "Bradley-Terry team strengths (full members, 2016 onward)",
+       subtitle = "Log-odds of beating India at a neutral ground; bars are 95% CIs",
+       x = "Strength relative to India (log-odds)", y = NULL) +
+  theme_minimal(base_size = 13)
+
+ggsave("bt_team_strengths.png", width = 8, height = 5, dpi = 200, bg = "white")
+```
+
+### Figure 5: Bat or field against each opponent
+
+```{r}
+toss_prob <- function(team, opponent, team_home = 0) {
+  p_bat   <- predict(BT_model_home,
+                     data.frame(bat_first = team, bat_second = opponent, home = team_home),
+                     type = "response")
+  p_field <- 1 - predict(BT_model_home,
+                         data.frame(bat_first = opponent, bat_second = team, home = -team_home),
+                         type = "response")
+  data.frame(team, opponent, team_home,
+             p_bat = unname(p_bat), p_field = unname(p_field),
+             bat_edge = unname(p_bat - p_field))
+}
+
+pairs <- combn(levels(bt_matches$bat_first), 2)
+all_pairs <- toss_prob(pairs[1, ], pairs[2, ]) |> arrange(desc(abs(bat_edge)))
+kable(head(all_pairs, 10), digits = 3, caption = "Matchups with the largest estimated toss edge")
+
+ggplot(all_pairs, aes(x = bat_edge)) +
+  geom_histogram(binwidth = 0.05, fill = "steelblue", colour = "white") +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey30") +
+  scale_x_continuous(labels = percent) +
+  labs(title = sprintf("Distribution of Estimated Toss Edges Across %d Full-Member Pairs",
+                       nrow(all_pairs)),
+       subtitle = sprintf("Neutral ground; positive = batting first favored (LRT p = %.3f)",
+                          lrt_sep_home[2, "Pr(>Chi)"]),
+       x = "Estimated win-probability edge (Bat - Field)",
+       y = "Number of matchups") +
+  theme_minimal()
+
+ggsave("toss_edge_hist.png", width = 8, height = 5, dpi = 200, bg = "white")
+
+toss_prob("New Zealand", "Sri Lanka", team_home = c(1, 0, -1))
+```
+
+### Figure 6: Own strength vs. opponent weakness
+
+```{r}
+toss_pref <- setNames(
+  ifelse(team_summary$`Win rate batting 1st (%)` > team_summary$`Win rate batting 2nd (%)`,
+         "bat", "field"),
+  team_summary$Team)
+toss_pref
+
+conflicts <- t20 |>
+  filter(match_id %in% clean_ids,
+         WonToss,
+         Team %in% full_members,
+         Opposition %in% full_members,
+         toss_pref[Team] != toss_pref[Opposition]) |>
+  mutate(Strategy = ifelse(toss_decision == toss_pref[Team], "Own Strength", "Opponent Weakness"))
+
+tab <- table(conflicts$Strategy, conflicts$Result)
+round(100 * prop.table(tab, margin = 1), 1)
+chisq.test(tab)
+
+strategy <- conflicts |>
+  group_by(Strategy) |>
+  summarise(n = n(), wins = sum(Result == "won"), .groups = "drop") |>
+  rowwise() |>
+  mutate(win_rate = wins / n, lo = wilson(wins, n)[1], hi = wilson(wins, n)[2]) |>
+  ungroup()
+
+ggplot(strategy, aes(Strategy, win_rate)) +
+  geom_col(width = 0.5, fill = "steelblue") +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.15) +
+  geom_hline(yintercept = 0.5, linetype = "dashed") +
+  geom_text(aes(label = paste0("n = ", n)), y = 0.05, colour = "white") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Toss winners: play to your strength or the opponent's weakness?",
+       subtitle = "Full-member matches where the two teams' records favor opposite decisions",
+       x = NULL, y = "Toss winner win rate") +
+  theme_minimal(base_size = 13)
+
+ggsave("own_vs_opponent.png", width = 7, height = 5, dpi = 200, bg = "white")
+```
